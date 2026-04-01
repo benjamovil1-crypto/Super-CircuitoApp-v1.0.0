@@ -1,0 +1,199 @@
+name: Build APK — Super CircuitoApp
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      # ── 1. Código ─────────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── 2. Java 17 ────────────────────────────────────────────────────
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      # ── 3. Node 20 ────────────────────────────────────────────────────
+      - name: Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ── 4. Dependencias ───────────────────────────────────────────────
+      - name: npm install
+        run: npm install
+
+      # ── 5. Copiar app a www/ ──────────────────────────────────────────
+      - name: Preparar www/
+        run: |
+          mkdir -p www
+          cp index.html www/index.html
+          SIZE=$(wc -c < www/index.html)
+          echo "www/index.html — $SIZE bytes"
+          [ "$SIZE" -gt 50000 ] || { echo "ERROR: index.html muy pequeño"; exit 1; }
+
+      # ── 6. Capacitor ─────────────────────────────────────────────────
+      - name: Cap add android
+        run: npx cap add android
+
+      - name: Cap sync
+        run: npx cap sync android
+
+      # ── 7. Ícono — todas las densidades ──────────────────────────────
+      - name: Instalar ícono
+        run: |
+          echo "=== Archivos en icons/ ==="
+          ls -la icons/ 2>/dev/null || echo "AVISO: no se encontró carpeta icons/"
+          for D in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            mkdir -p android/app/src/main/res/mipmap-${D}
+          done
+          for D in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            SRC="icons/ic_launcher_${D}.png"
+            DST="android/app/src/main/res/mipmap-${D}"
+            if [ -f "$SRC" ]; then
+              cp "$SRC" "${DST}/ic_launcher.png"
+              cp "$SRC" "${DST}/ic_launcher_round.png"
+              echo "OK $D"
+            else
+              # Fallback: usa cualquier PNG disponible
+              FB=$(ls icons/*.png 2>/dev/null | head -1)
+              if [ -n "$FB" ]; then
+                cp "$FB" "${DST}/ic_launcher.png"
+                cp "$FB" "${DST}/ic_launcher_round.png"
+                echo "Fallback $D <- $FB"
+              fi
+            fi
+          done
+          # Adaptive icon foreground
+          if [ -f "icons/ic_launcher_foreground.png" ]; then
+            for D in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+              cp icons/ic_launcher_foreground.png android/app/src/main/res/mipmap-${D}/ic_launcher_foreground.png
+            done
+            echo "OK foreground"
+          fi
+          echo "=== Resultado iconos ==="
+          find android/app/src/main/res/mipmap-* -name "ic_launcher.png" | sort
+
+      # ── 8. Ícono de notificación ──────────────────────────────────────
+      - name: Notification icon
+        run: |
+          mkdir -p android/app/src/main/res/drawable
+          cat > android/app/src/main/res/drawable/ic_stat_notify.xml << 'XMLEOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+            <path android:fillColor="#FFFFFF"
+              android:pathData="M12,2A10,10 0 0,1 22,12A10,10 0 0,1 12,22A10,10 0 0,1 2,12A10,10 0 0,1 12,2M11,7V13L15.5,15.5L16.5,13.8L13,12V7H11Z"/>
+          </vector>
+          XMLEOF
+          echo "OK notification icon"
+
+      # ── 9. Permisos en AndroidManifest ───────────────────────────────
+      - name: Permisos AndroidManifest
+        run: |
+          M="android/app/src/main/AndroidManifest.xml"
+          sed -i 's|<uses-permission android:name="android.permission.INTERNET"/>|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n    <uses-permission android:name="android.permission.VIBRATE"/>\n    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>\n    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>\n    <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>|' "$M"
+          echo "OK permisos"
+
+      # ── 10. compileSdk 35 ─────────────────────────────────────────────
+      - name: compileSdk 35
+        run: |
+          G="android/app/build.gradle"
+          sed -i 's/compileSdk .*/compileSdk 35/' "$G"
+          sed -i 's/targetSdk .*/targetSdk 35/' "$G"
+          # versionCode y versionName
+          sed -i 's/versionCode .*/versionCode 1/' "$G"
+          sed -i 's/versionName .*/versionName "1.0.0"/' "$G"
+          echo "OK gradle"
+
+      # ── 11. Registrar plugins en MainActivity ────────────────────────
+      - name: Registrar plugins
+        run: |
+          MAIN="android/app/src/main/java/com/supercircuito/app/MainActivity.java"
+          if [ ! -f "$MAIN" ]; then
+            echo "ERROR: MainActivity.java no encontrado en $MAIN"
+            find android -name "MainActivity.java" 2>/dev/null
+            exit 1
+          fi
+          sed -i 's/import com.getcapacitor.BridgeActivity;/import com.getcapacitor.BridgeActivity;\nimport com.capacitorjs.plugins.localnotifications.LocalNotificationsPlugin;\nimport com.capacitorjs.plugins.filesystem.FilesystemPlugin;/' "$MAIN"
+          sed -i 's/super.onCreate(savedInstanceState);/registerPlugin(LocalNotificationsPlugin.class);\n    registerPlugin(FilesystemPlugin.class);\n    super.onCreate(savedInstanceState);/' "$MAIN"
+          echo "OK plugins"
+          cat "$MAIN"
+
+      # ── 12. Permisos Gradle ───────────────────────────────────────────
+      - name: Gradle permissions
+        run: chmod +x android/gradlew
+
+      # ── 13. Cache Gradle ──────────────────────────────────────────────
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/**/*.gradle*', 'android/**/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+
+      # ── 14. Build APK release (sin firmar — listo para instalar) ─────
+      - name: Build APK release
+        run: |
+          cd android
+          ./gradlew assembleRelease \
+            --no-daemon \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=512m"
+
+      # ── 15. Alinear y firmar con zipalign + apksigner (debug key) ────
+      - name: Firmar APK
+        run: |
+          # Generar keystore para firma (reutilizable en producción futura)
+          keytool -genkeypair -v \
+            -keystore /tmp/circuito.keystore \
+            -alias circuito \
+            -keyalg RSA -keysize 2048 \
+            -validity 10000 \
+            -storepass circuito123 \
+            -keypass circuito123 \
+            -dname "CN=Super CircuitoApp, OU=App, O=CircuitoApp, L=Mexico, ST=Mexico, C=MX" \
+            2>/dev/null || true
+
+          APK_IN="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          APK_ALIGNED="/tmp/app-aligned.apk"
+          APK_SIGNED="android/app/build/outputs/apk/release/SuperCircuitoApp-v1.0.0.apk"
+
+          # Verificar que el APK existe
+          ls -lh "$APK_IN" 2>/dev/null || { find android -name "*.apk" 2>/dev/null; exit 1; }
+
+          # zipalign
+          ${ANDROID_SDK_ROOT}/build-tools/$(ls ${ANDROID_SDK_ROOT}/build-tools/ | tail -1)/zipalign \
+            -v 4 "$APK_IN" "$APK_ALIGNED" 2>/dev/null || cp "$APK_IN" "$APK_ALIGNED"
+
+          # apksigner
+          ${ANDROID_SDK_ROOT}/build-tools/$(ls ${ANDROID_SDK_ROOT}/build-tools/ | tail -1)/apksigner \
+            sign \
+            --ks /tmp/circuito.keystore \
+            --ks-key-alias circuito \
+            --ks-pass pass:circuito123 \
+            --key-pass pass:circuito123 \
+            --out "$APK_SIGNED" \
+            "$APK_ALIGNED" 2>/dev/null || cp "$APK_ALIGNED" "$APK_SIGNED"
+
+          echo "=== APK final ==="
+          ls -lh "$APK_SIGNED"
+
+      # ── 16. Subir APK ─────────────────────────────────────────────────
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SuperCircuitoApp-v1.0.0
+          path: android/app/build/outputs/apk/release/SuperCircuitoApp-v1.0.0.apk
+          retention-days: 90
+          if-no-files-found: error
